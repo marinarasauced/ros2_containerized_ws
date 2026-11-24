@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Checks that the CUDA toolkit of this image runs on the GPU driver of the host.
+# usage : docker compose run --rm dev doctor
+set -euo pipefail
+dir=$(mktemp -d)
+trap 'rm -rf "${dir}"' EXIT
+cat > "${dir}/check.cu" <<'EOF'
+#include <cstdio>
+#include <cuda_runtime.h>
+
+__global__ void add_one(int* x) { *x += 1; }
+
+int main() {
+    int drv = 0, rt = 0;
+    cudaDriverGetVersion(&drv);
+    cudaRuntimeGetVersion(&rt);
+    std::printf("host driver supports CUDA %d.%d; image runtime is CUDA %d.%d\n",
+                drv / 1000, (drv % 1000) / 10, rt / 1000, (rt % 1000) / 10);
+    int n = 0;
+    cudaError_t e = cudaGetDeviceCount(&n);
+    if (e != cudaSuccess || n == 0) {
+        std::printf("FAIL: no device: %s\n", cudaGetErrorString(e));
+        return 1;
+    }
+    cudaDeviceProp p{};
+    cudaGetDeviceProperties(&p, 0);
+    std::printf("device 0: %s, sm_%d%d, integrated=%d\n", p.name, p.major, p.minor, p.integrated);
+    int* d = nullptr;
+    int h = 0;
+    cudaMalloc(&d, sizeof(int));
+    cudaMemset(d, 0, sizeof(int));
+    add_one<<<1, 1>>>(d);
+    e = cudaGetLastError();
+    if (e == cudaSuccess) e = cudaMemcpy(&h, d, sizeof(int), cudaMemcpyDeviceToHost);
+    if (e != cudaSuccess || h != 1) {
+        std::printf("FAIL: kernel: %s\n", cudaGetErrorString(e));
+        return 1;
+    }
+    std::printf("OK: a kernel ran on the GPU\n");
+    return 0;
+}
+EOF
+arch=${CUDA_ARCHITECTURES:-native}
+[[ "${arch}" =~ ^[0-9]+$ ]] && arch="sm_${arch}"
+nvcc -arch="${arch}" -o "${dir}/check" "${dir}/check.cu"
+"${dir}/check"

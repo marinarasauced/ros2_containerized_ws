@@ -1,0 +1,1001 @@
+#!/usr/bin/python3
+"""Build CMake libraries, Python venvs and ROS 2 packages from blueprint.yaml.
+
+usage : workspace [options] [target ...]
+  target    name | name/build | name/test | venv/<name>
+"""
+# Overview:
+#   Blueprint  reads and checks blueprint.yaml.
+#   Runner     turns the blueprint into steps (library build/test, venv, package build/test),
+#              in blueprint order. A step runs only if the hash of its inputs and of its
+#              upstream steps is not the hash in its stamp file.
+#   main       parses the options and runs one command.
+import argparse
+import contextlib
+import functools
+import hashlib
+import heapq
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+import yaml
+
+SKIP_DIRS = {".git", "__pycache__", "build", "install", "log", ".pytest_cache", ".mypy_cache", ".vscode"}
+COLCON_MAIN = "import sys; from colcon_core.command import main; sys.exit(main())"
+DEP_TAGS = ("depend", "build_depend", "build_export_depend", "buildtool_depend", "exec_depend", "test_depend")
+# (variable, subfolder of the library install prefix)
+LIB_PATHS = (("CMAKE_PREFIX_PATH", ""), ("LD_LIBRARY_PATH", "/lib"), ("PKG_CONFIG_PATH", "/lib/pkgconfig"), ("PATH", "/bin"))
+# modules that colcon needs in an isolated venv: {import name: pip name}
+COLCON_BOOTSTRAP = {"colcon_core": "colcon-common-extensions", "setuptools": "setuptools",
+                    "catkin_pkg": "catkin_pkg", "osrf_pycommon": "osrf_pycommon"}
+# ANSI SGR codes: the lines of workspace in color, and the output of the commands in off-white
+STYLES = {"run": "1;36", "skip": "32", "ok": "32", "stale": "33", "warn": "1;33", "error": "1;31",
+          "clean": "1;35", "note": "36", "cmd": "1;94", "output": "38;5;250"}
+
+
+class BlueprintError(Exception):
+    """
+    Error in blueprint.yaml or in a target name. 'main' prints it and exits with code 2.
+    """
+
+
+
+# --- Output ---------------------------------------------------------------------
+
+
+def color_enabled(stream):
+    """
+    True if 'stream' is a terminal, NO_COLOR is not set, and TERM is not 'dumb'.
+    """
+    return stream.isatty() and "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb"
+
+
+def paint(text, style, stream=sys.stdout):
+    """
+    Returns 'text' in the color of 'style', or 'text' unchanged if 'stream' has no color.
+    """
+    if not color_enabled(stream):
+        return text
+    return f"\033[{STYLES[style]}m{text}\033[0m"
+
+
+@contextlib.contextmanager
+def command_output():
+    """
+    Shows the output of a command in off-white, and resets the color after the command, also if it fails.
+    A command that prints its own colors goes back to the terminal color after them.
+    """
+    color = color_enabled(sys.stdout)
+    if color:
+        sys.stdout.write(f"\033[{STYLES['output']}m")
+        sys.stdout.flush()
+    try:
+        yield
+    finally:
+        if color:
+            sys.stdout.write("\033[0m")
+            sys.stdout.flush()
+
+
+
+# --- Blueprint ------------------------------------------------------------------
+
+
+@dataclass
+class Venv:
+    """
+    Python venv from 'venvs.<name>' in the blueprint.
+    """
+    name: str
+    dir: Path
+    requirements: list
+    pip: list
+    system_site_packages: bool
+    python: str
+
+
+@dataclass
+class Library:
+    """
+    CMake library from 'libraries[]' in the blueprint.
+    """
+    name: str
+    path: Path
+    depends: list
+    build_type: str
+    generator: str
+    cmake_args: list
+    env: dict
+    test: bool
+    test_args: list
+    skip: bool
+
+
+@dataclass
+class Package:
+    """
+    ROS 2 package from 'packages[]' in the blueprint, with the name, build type, and dependencies from its package.xml.
+    """
+    name: str
+    path: Path
+    build_type: str
+    xml_deps: set
+    venv: str | None
+    depends: list
+    depends_given: bool     # False: the package depends on all libraries
+    cmake_args: list
+    colcon_args: list
+    env: dict
+    test: bool
+    skip: bool
+
+
+def _list(value, what):
+    """
+    Returns 'value' as a list of strings, with environment variables expanded.
+    A string is split as a shell does.
+    """
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [os.path.expandvars(v) for v in shlex.split(value)]
+    if not isinstance(value, list):
+        raise BlueprintError(f"{what} : expected a list")
+    return [os.path.expandvars(str(v)) for v in value]
+
+
+def _env(value, what):
+    """
+    Returns 'value' as a mapping of strings, with environment variables expanded.
+    """
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise BlueprintError(f"{what} : expected a mapping")
+    return {str(k): os.path.expandvars(str(v)) for k, v in value.items()}
+
+
+def _keys(entry, allowed, what):
+    """
+    Raises a BlueprintError if 'entry' is not a mapping or has a key that is not in 'allowed'.
+    """
+    if not isinstance(entry, dict):
+        raise BlueprintError(f"{what} : expected a mapping")
+    unknown = set(entry) - set(allowed)
+    if unknown:
+        raise BlueprintError(f"{what} : unknown keys {sorted(unknown)}")
+
+
+def _sort(items, deps, kind):
+    """
+    Returns 'items' in dependency order, with the list order for items that do not depend on each other.
+    'deps' returns the names that an item depends on ; names that are not in 'items' are ignored.
+    """
+    index = {item.name: i for i, item in enumerate(items)}
+    pending = {item.name: {d for d in deps(item) if d in index} for item in items}
+    users = {name: [] for name in index}
+    for name, ds in pending.items():
+        for d in ds:
+            users[d].append(name)
+    ready = [index[name] for name, ds in pending.items() if not ds]
+    heapq.heapify(ready)
+    ordered = []
+    while ready:
+        item = items[heapq.heappop(ready)]
+        ordered.append(item)
+        for user in users[item.name]:
+            pending[user].discard(item.name)
+            if not pending[user]:
+                heapq.heappush(ready, index[user])
+    if len(ordered) < len(items):
+        blocked = [item.name for item in items if pending[item.name]]
+        raise BlueprintError(f"{kind} : dependency cycle, or a dependency on a cycle : {', '.join(blocked)}")
+    return ordered
+
+
+def _package_xml(path):
+    """
+    Returns the name, the build type, and the names of all dependencies in the package.xml of 'path'.
+    """
+    root = ET.parse(path / "package.xml").getroot()
+    name = root.findtext("name").strip()
+    build_type = (root.findtext("export/build_type") or "ament_cmake").strip()
+    deps = {e.text.strip() for tag in DEP_TAGS for e in root.findall(tag) if e.text}
+    return name, build_type, deps
+
+
+class Blueprint:
+    """
+    Contents of blueprint.yaml, checked and with the defaults applied.
+    """
+    def __init__(self, path, paths_only=False):
+        """
+        Reads and checks the blueprint at 'path'.
+        If 'paths_only' is true, it reads only 'paths', because --print-env runs at each shell start.
+        """
+        self.file = path.resolve()
+        self.root = self.file.parent
+        data = yaml.safe_load(self.file.read_text()) or {}
+        _keys(data, ("version", "paths", "defaults", "venvs", "libraries", "packages"), "blueprint")
+        if data.get("version", 1) != 1:
+            raise BlueprintError("blueprint : only version 1 is known")
+
+        self._parse_paths(data.get("paths") or {})
+        if paths_only:
+            return
+        self._parse_defaults(data.get("defaults") or {})
+        self._parse_venvs(data.get("venvs") or {})
+        self._parse_libraries(data.get("libraries") or [])
+        self._parse_packages(data.get("packages") or [])
+
+    def _path(self, value):
+        """
+        Returns 'value' as a path, with environment variables expanded. A relative path is relative to the blueprint.
+        """
+        p = Path(os.path.expandvars(str(value)))
+        return p if p.is_absolute() else self.root / p
+
+    def _parse_paths(self, paths):
+        """
+        Reads 'paths': the library build and install folders, the ROS workspace, and the venv home.
+        """
+        _keys(paths, ("library_build", "library_install", "workspace", "venvs"), "paths")
+        self.lib_build = self._path(paths.get("library_build", "libraries/build"))
+        self.lib_install = self._path(paths.get("library_install", "libraries/install"))
+        self.ws = self._path(paths.get("workspace", "ros2_ws"))
+        self.venv_root = self._path(paths.get("venvs", os.environ.get("WORKON_HOME", ".virtualenvs")))
+
+    def _parse_defaults(self, defaults):
+        """
+        Reads 'defaults': the job count and the CMake and colcon defaults.
+        """
+        _keys(defaults, ("jobs", "cmake", "colcon"), "defaults")
+        self.jobs = int(defaults.get("jobs") or os.cpu_count() or 1)
+
+        cmake = defaults.get("cmake") or {}
+        _keys(cmake, ("generator", "build_type", "args"), "defaults.cmake")
+        self.generator = cmake.get("generator", "Ninja")
+        self.build_type = cmake.get("build_type", "RelWithDebInfo")
+        self.cmake_args = _list(cmake.get("args"), "defaults.cmake.args")
+
+        colcon = defaults.get("colcon") or {}
+        _keys(colcon, ("symlink_install", "args", "cmake_args"), "defaults.colcon")
+        self.symlink_install = bool(colcon.get("symlink_install", True))
+        self.colcon_args = _list(colcon.get("args"), "defaults.colcon.args")
+        self.colcon_cmake_args = _list(colcon.get("cmake_args"), "defaults.colcon.cmake_args")
+
+    def _parse_venvs(self, entries):
+        """
+        Reads 'venvs' and checks that each requirement file exists.
+        """
+        self.venvs = {}
+        for name, entry in entries.items():
+            entry = entry or {}
+            what = f"venvs.{name}"
+            _keys(entry, ("requirements", "pip", "system_site_packages", "python"), what)
+            requirements = [self._path(r) for r in _list(entry.get("requirements"), what)]
+            for r in requirements:
+                if not r.is_file():
+                    raise BlueprintError(f"{what} : requirements file not found : {r}")
+            self.venvs[name] = Venv(
+                name=name,
+                dir=self.venv_root / name,
+                requirements=requirements,
+                pip=_list(entry.get("pip"), what),
+                system_site_packages=bool(entry.get("system_site_packages", True)),
+                python=entry.get("python", "/usr/bin/python3"),
+            )
+
+    def _parse_libraries(self, entries):
+        """
+        Reads 'libraries', checks each path and each dependency, and sorts the libraries in dependency order.
+        """
+        self.libraries = []
+        names = set()
+        for i, entry in enumerate(entries):
+            what = f"libraries[{i}]"
+            _keys(entry, ("name", "path", "depends", "build_type", "generator", "cmake_args", "env",
+                          "test", "test_args", "skip"), what)
+            if "name" not in entry or "path" not in entry:
+                raise BlueprintError(f"{what} : 'name' and 'path' are necessary")
+            name = str(entry["name"])
+            what = f"library {name}"
+            if name in names:
+                raise BlueprintError(f"{what} : name is used two times")
+            path = self._path(entry["path"])
+            if not (path / "CMakeLists.txt").is_file():
+                raise BlueprintError(f"{what} : no CMakeLists.txt in {path}")
+            depends = _list(entry.get("depends"), what)
+            names.add(name)
+            self.libraries.append(Library(
+                name=name,
+                path=path,
+                depends=depends,
+                build_type=entry.get("build_type", self.build_type),
+                generator=entry.get("generator", self.generator),
+                cmake_args=self.cmake_args + _list(entry.get("cmake_args"), what),
+                env=_env(entry.get("env"), what),
+                test=bool(entry.get("test", False)),
+                test_args=_list(entry.get("test_args"), what),
+                skip=bool(entry.get("skip", False)),
+            ))
+
+        for lib in self.libraries:
+            for dep in lib.depends:
+                if dep not in names:
+                    raise BlueprintError(f"library {lib.name} : depends on '{dep}', which is not a listed library")
+        self.libraries = _sort(self.libraries, lambda lib: lib.depends, "libraries")
+
+    def _parse_packages(self, entries):
+        """
+        Reads 'packages' and their package.xml files, checks the venvs and the dependencies, and sorts the packages.
+        colcon builds one package at a time, so a package comes after the listed packages in its package.xml and its 'depends'.
+        """
+        lib_names = {lib.name for lib in self.libraries}
+        self.packages = []
+        pkg_names = set()
+        for i, entry in enumerate(entries):
+            what = f"packages[{i}]"
+            _keys(entry, ("path", "name", "venv", "depends", "cmake_args", "colcon_args", "env", "test", "skip"), what)
+            if "path" not in entry:
+                raise BlueprintError(f"{what} : 'path' is necessary")
+            path = self._path(entry["path"])
+            if not (path / "package.xml").is_file():
+                raise BlueprintError(f"{what} : no package.xml in {path}")
+            name, build_type, xml_deps = _package_xml(path)
+            what = f"package {name}"
+            if entry.get("name") not in (None, name):
+                raise BlueprintError(f"{what} : 'name' is '{entry['name']}', but package.xml says '{name}'")
+            if name in pkg_names or name in lib_names:
+                raise BlueprintError(f"{what} : name is used two times")
+            venv = entry.get("venv")
+            if venv is not None and venv not in self.venvs:
+                raise BlueprintError(f"{what} : venv '{venv}' is not in 'venvs'")
+            depends = _list(entry.get("depends"), what)
+            self.packages.append(Package(
+                name=name,
+                path=path,
+                build_type=build_type,
+                xml_deps=xml_deps,
+                venv=venv,
+                depends=depends,
+                depends_given="depends" in entry,
+                cmake_args=_list(entry.get("cmake_args"), what),
+                colcon_args=_list(entry.get("colcon_args"), what),
+                env=_env(entry.get("env"), what),
+                test=bool(entry.get("test", False)),
+                skip=bool(entry.get("skip", False)),
+            ))
+            pkg_names.add(name)
+
+        for p in self.packages:
+            for dep in p.depends:
+                if dep not in lib_names and dep not in pkg_names:
+                    raise BlueprintError(f"package {p.name} : depends on '{dep}', which is not a listed library or package")
+        self.packages = _sort(self.packages, lambda p: p.xml_deps | set(p.depends), "packages")
+
+    def unlisted(self):
+        """
+        Returns the folders with a package.xml in the workspace 'src' folder that the blueprint does not list.
+        """
+        listed = {p.path.resolve() for p in self.packages}
+        found = []
+        for dirpath, dirnames, filenames in os.walk(self.ws / "src"):
+            if "COLCON_IGNORE" in filenames or "AMENT_IGNORE" in filenames:
+                dirnames[:] = []
+                continue
+            if "package.xml" in filenames:
+                dirnames[:] = []
+                if Path(dirpath).resolve() not in listed:
+                    found.append(Path(dirpath))
+                continue
+            dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        return sorted(found)
+
+
+
+# --- Hashing and Environment ----------------------------------------------------
+
+
+def tree_fingerprint(paths):
+    """
+    Returns a hash of the file list (path, size, mtime) under each of 'paths'.
+    It does not read the file contents, so it is fast.
+    """
+    h = hashlib.sha256()
+    for root in paths:
+        root = Path(root)
+        rows = []
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+            for f in filenames:
+                p = os.path.join(dirpath, f)
+                try:
+                    st = os.stat(p)
+                except FileNotFoundError:
+                    continue
+                rows.append(f"{os.path.relpath(p, root)} {st.st_size} {st.st_mtime_ns}")
+        rows.sort()
+        h.update(f"{root}\n".encode())
+        h.update("\n".join(rows).encode())
+    return h.hexdigest()
+
+
+def digest(*parts):
+    """
+    Returns the sha256 of 'parts' as JSON.
+    """
+    return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def prepend(env, var, value):
+    """
+    Puts 'value' first in the path list 'var' of 'env', and removes other copies of it.
+    """
+    items = [x for x in env.get(var, "").split(os.pathsep) if x and x != value]
+    env[var] = os.pathsep.join([value] + items)
+
+
+def ros_env():
+    """
+    Returns the environment after 'source /opt/ros/$ROS_DISTRO/setup.bash'.
+    """
+    distro = os.environ.get("ROS_DISTRO")
+    setup = Path(f"/opt/ros/{distro}/setup.bash")
+    if not distro or not setup.is_file():
+        raise BlueprintError(f"ROS setup not found : {setup}")
+    out = subprocess.run(["bash", "-c", f"source {shlex.quote(str(setup))} >/dev/null && env -0"],
+                         check=True, capture_output=True).stdout
+    return dict(kv.split("=", 1) for kv in out.decode().split("\0") if "=" in kv)
+
+
+def lib_env(bp, env):
+    """
+    Adds the library install prefix to the path variables of 'env', and returns 'env'.
+    """
+    for var, sub in LIB_PATHS:
+        prepend(env, var, f"{bp.lib_install}{sub}")
+    return env
+
+
+
+# --- Steps ----------------------------------------------------------------------
+
+
+@dataclass
+class Step:
+    """
+    One unit of work. 'key' returns the inputs to hash, and 'run' does the work.
+    """
+    name: str
+    label: str
+    stamp: Path
+    key: Callable
+    run: Callable
+    deps: list = field(default_factory=list)
+    hash: str | None = None
+
+
+class Runner:
+    """
+    Steps made from the blueprint, with their hashes and stamps, and the commands that run them.
+    """
+    def __init__(self, bp, args):
+        """
+        Makes the steps of the blueprint 'bp', in blueprint order.
+        """
+        self.bp, self.args = bp, args
+        self._identities = {}
+        self.stamps_lib = bp.lib_build / ".stamps"
+        self.stamps_ws = bp.ws / "build" / ".stamps"
+        self.steps = {}
+        self.order = []
+        self._plan()
+
+    @functools.cached_property
+    def env(self):
+        """
+        Returns the ROS and library environment.
+        It is made only when a step runs, because --list, --dry-run, and --clean do not need it.
+        """
+        env = lib_env(self.bp, ros_env())
+        env["COLCON_LOG_PATH"] = str(self.bp.ws / "log")
+        return env
+
+    def _add(self, name, label, stamp, key, run, deps=()):
+        """
+        Adds a step at the end of the order. A dependency that occurs two times is kept once.
+        """
+        self.steps[name] = Step(name, label, stamp, key, run, list(dict.fromkeys(deps)))
+        self.order.append(name)
+
+    def _plan(self):
+        """
+        Adds the steps of the libraries, the venvs, and the packages, in this order.
+        """
+        for lib in self.bp.libraries:
+            if not lib.skip:
+                self._plan_library(lib)
+        for venv in self.bp.venvs.values():
+            self._add(f"venv/{venv.name}", f"venv {venv.name}", venv.dir / ".workspace-stamp",
+                      key=lambda v=venv: [self._venv_identity(v), [r.read_text() for r in v.requirements], v.pip],
+                      run=lambda v=venv: self._venv_build(v))
+        all_libs = [f"{lib.name}/build" for lib in self.bp.libraries if not lib.skip]
+        listed = {p.name for p in self.bp.packages if not p.skip}
+        for p in self.bp.packages:
+            if not p.skip:
+                self._plan_package(p, all_libs, listed)
+
+    def _plan_library(self, lib):
+        """
+        Adds the build step of 'lib', and its test step if 'test' is true.
+        """
+        n = lib.name
+        self._add(f"{n}/build", f"library {n}", self.stamps_lib / n / "build",
+                  key=lambda: [tree_fingerprint([lib.path]), self._lib_cmds(lib), lib.env],
+                  run=lambda: self._lib_build(lib),
+                  deps=[f"{d}/build" for d in lib.depends if f"{d}/build" in self.steps])
+        if lib.test:
+            self._add(f"{n}/test", f"library {n} test", self.stamps_lib / n / "test",
+                      key=lambda: [lib.test_args],
+                      run=lambda: self._lib_test(lib),
+                      deps=[f"{n}/build"])
+
+    def _plan_package(self, p, all_libs, listed):
+        """
+        Adds the build step of 'p', and its test step if 'test' is true.
+        The build step depends on the listed packages in its package.xml, on 'depends' (or all libraries), and on its venv.
+        """
+        n = p.name
+        deps = [f"{d}/build" for d in sorted(p.xml_deps & listed)]
+        deps += [f"{d}/build" for d in p.depends if f"{d}/build" in self.steps]
+        if not p.depends_given:
+            deps += all_libs
+        if p.venv:
+            deps.append(f"venv/{p.venv}")
+        label = f"package {n}" + (f" (venv {p.venv})" if p.venv else "")
+        self._add(f"{n}/build", label, self.stamps_ws / n / "build",
+                  key=lambda: [tree_fingerprint([p.path]), self._colcon_build_cmd(p), p.env],
+                  run=lambda: self._pkg_build(p),
+                  deps=deps)
+        if p.test:
+            self._add(f"{n}/test", f"package {n} test", self.stamps_ws / n / "test",
+                      key=lambda: [self._colcon_test_cmd(p)],
+                      run=lambda: self._pkg_test(p),
+                      deps=[f"{n}/build"])
+
+    def select(self, targets, up_to):
+        """
+        Returns the names of the steps to run, in blueprint order.
+        A target is a step name or the part before '/'. A package always gets its venv. 'up_to' adds all upstream steps.
+        """
+        if not targets:
+            names = list(self.order)
+        else:
+            chosen = set()
+            for t in targets:
+                matches = [s for s in self.order if s == t or s.rsplit("/", 1)[0] == t]
+                if not matches:
+                    raise BlueprintError(f"unknown target '{t}' (see --list)")
+                chosen.update(matches)
+            todo = list(chosen)
+            while todo:
+                s = todo.pop()
+                for d in self.steps[s].deps:
+                    if d not in chosen and (up_to or d.startswith("venv/")):
+                        chosen.add(d)
+                        todo.append(d)
+            names = [s for s in self.order if s in chosen]
+        if self.args.no_test:
+            names = [s for s in names if not s.endswith("/test")]
+        return names
+
+    def targets(self):
+        """
+        Returns the names of all targets, in blueprint order : the libraries, the venvs (venv/<name>), then the packages.
+        """
+        return ([lib.name for lib in self.bp.libraries] + [f"venv/{v}" for v in self.bp.venvs]
+                + [p.name for p in self.bp.packages])
+
+    def compute_hash(self, step):
+        """
+        Returns the hash of the inputs of 'step' and of the hashes of its upstream steps.
+        """
+        if step.hash is None:
+            dep_hashes = [self.compute_hash(self.steps[d]) for d in step.deps]
+            step.hash = digest(step.key(), dep_hashes)
+        return step.hash
+
+    def stamped(self, step):
+        """
+        True if the stamp file of 'step' has the current hash.
+        """
+        try:
+            return step.stamp.read_text().strip() == self.compute_hash(step)
+        except FileNotFoundError:
+            return False
+
+    def sh(self, cmd, cwd, env=None, extra=None):
+        """
+        Prints 'cmd' and runs it in 'cwd'. 'extra' adds variables to 'env' (default: the runner environment).
+        """
+        e = dict(env or self.env)
+        e.update(extra or {})
+        print(paint("       $ " + shlex.join(map(str, cmd)), "cmd"), flush=True)
+        with command_output():
+            subprocess.run([str(c) for c in cmd], cwd=cwd, env=e, check=True)
+
+    def execute(self, names):
+        """
+        Runs each step in 'names' whose stamp is not current, then writes its new stamp.
+        """
+        for n in names:
+            step = self.steps[n]
+            if not self.args.force and self.stamped(step):
+                print(paint(f"[skip] {step.label}", "skip"), flush=True)
+                continue
+            print(paint(f"[run]  {step.label}", "run"), flush=True)
+            if self.args.dry_run:
+                continue
+            step.run()
+            step.hash = None    # the run can change the inputs (for example a new venv), so hash again
+            h = self.compute_hash(step)
+            step.stamp.parent.mkdir(parents=True, exist_ok=True)
+            step.stamp.write_text(h + "\n")
+
+    def _bdir(self, lib):
+        """
+        Returns the CMake build folder of 'lib'.
+        """
+        return self.bp.lib_build / lib.name
+
+    def _lib_cmds(self, lib):
+        """
+        Returns the configure, build, and install commands of 'lib'.
+        """
+        bdir = self._bdir(lib)
+        configure = ["cmake", "-S", lib.path, "-B", bdir, "-G", lib.generator,
+                     f"-DCMAKE_BUILD_TYPE={lib.build_type}",
+                     f"-DCMAKE_INSTALL_PREFIX={self.bp.lib_install}",
+                     f"-DCMAKE_PREFIX_PATH={self.bp.lib_install}",
+                     *lib.cmake_args]
+        return [configure,
+                ["cmake", "--build", bdir, "--parallel", str(self.bp.jobs)],
+                ["cmake", "--install", bdir]]
+
+    def _lib_build(self, lib):
+        """
+        Configures, builds, and installs 'lib'. If the generator changed, it removes the build folder first.
+        """
+        bdir = self._bdir(lib)
+        cache = bdir / "CMakeCache.txt"
+        if cache.is_file() and f"CMAKE_GENERATOR:INTERNAL={lib.generator}\n" not in cache.read_text():
+            print(paint(f"       generator changed : removing {bdir}", "note"))
+            shutil.rmtree(bdir)
+        for cmd in self._lib_cmds(lib):
+            self.sh(cmd, cwd=lib.path, extra=lib.env)
+
+    def _lib_test(self, lib):
+        """
+        Runs ctest for 'lib'.
+        """
+        bdir = self._bdir(lib)
+        self.sh(["ctest", "--test-dir", bdir, "--output-on-failure", *lib.test_args], cwd=bdir, extra=lib.env)
+
+    def _venv_identity(self, venv):
+        """
+        Returns the values that make 'venv': the interpreter, its version, system_site_packages, and the folder.
+        If one changes, the venv is made again, because pip cannot change them.
+        """
+        if venv.name not in self._identities:
+            version = subprocess.run([venv.python, "-c", "import sys; print(sys.version)"],
+                                     check=True, capture_output=True, text=True).stdout.strip()
+            self._identities[venv.name] = {
+                "python": venv.python, "version": version,
+                "system_site_packages": venv.system_site_packages,
+                "dir": str(venv.dir), "tool": "mkvirtualenv",
+            }
+        return self._identities[venv.name]
+
+    def _venv_python(self, venv):
+        """
+        Returns the interpreter of 'venv'.
+        """
+        return venv.dir / "bin" / "python"
+
+    def _venv_env(self, venv):
+        """
+        Returns the runner environment with 'venv' activated.
+        """
+        env = dict(self.env)
+        env["VIRTUAL_ENV"] = str(venv.dir)
+        prepend(env, "PATH", str(venv.dir / "bin"))
+        env.pop("PYTHONHOME", None)
+        return env
+
+    def _wrapper(self, command, *args):
+        """
+        Runs a virtualenvwrapper command (mkvirtualenv, rmvirtualenv) with WORKON_HOME set to 'paths.venvs'.
+        """
+        self.bp.venv_root.mkdir(parents=True, exist_ok=True)
+        script = 'source "$(command -v virtualenvwrapper.sh)" && ' + command + ' "$@"'
+        env = dict(self.env)
+        env["WORKON_HOME"] = str(self.bp.venv_root)
+        env.setdefault("VIRTUALENVWRAPPER_PYTHON", "/usr/bin/python3")
+        env.pop("VIRTUAL_ENV", None)
+        self.sh(["bash", "-c", script, command, *args], cwd=self.bp.root, env=env)
+
+    def _venv_build(self, venv):
+        """
+        Makes 'venv' if necessary, then installs colcon (if missing), the requirement files, and the 'pip' specs.
+        """
+        identity_file = venv.dir / ".workspace-identity"
+        identity = json.dumps(self._venv_identity(venv), sort_keys=True)
+        if venv.dir.exists() and (not identity_file.is_file() or identity_file.read_text() != identity):
+            print(paint(f"       python, system_site_packages, folder or tool changed : removing {venv.dir}", "note"))
+            shutil.rmtree(venv.dir)
+        if not venv.dir.exists():
+            args = ["-p", venv.python]
+            if venv.system_site_packages:
+                args.append("--system-site-packages")
+            self._wrapper("mkvirtualenv", *args, venv.name)
+            identity_file.write_text(identity)
+
+        py = self._venv_python(venv)
+        env = self._venv_env(venv)
+        probe = subprocess.run([py, "-c", "import " + ", ".join(COLCON_BOOTSTRAP)], env=env, capture_output=True)
+        if probe.returncode:
+            self.sh([py, "-m", "pip", "install", *COLCON_BOOTSTRAP.values()], cwd=self.bp.root, env=env)
+        for r in venv.requirements:
+            self.sh([py, "-m", "pip", "install", "-r", r], cwd=r.parent, env=env)
+        if venv.pip:
+            self.sh([py, "-m", "pip", "install", *venv.pip], cwd=self.bp.root, env=env)
+
+    def _colcon(self, p):
+        """
+        Returns the colcon command for 'p'.
+        For a package with a venv, it is colcon from the venv interpreter, so that the entry points use that venv.
+        """
+        if p.venv:
+            return [str(self._venv_python(self.bp.venvs[p.venv])), "-c", COLCON_MAIN]
+        return ["colcon"]
+
+    def _colcon_cmd(self, p, verb):
+        """
+        Returns the colcon 'verb' command for 'p' only, with the listed packages as base paths.
+        """
+        ws = self.bp.ws
+        base_paths = [str(q.path) for q in self.bp.packages if not q.skip]
+        return self._colcon(p) + [verb, "--base-paths", *base_paths, "--packages-select", p.name,
+                                  "--build-base", str(ws / "build"), "--install-base", str(ws / "install")]
+
+    def _colcon_build_cmd(self, p):
+        """
+        Returns the colcon build command of 'p', with the defaults and the arguments of 'p'.
+        """
+        cmd = self._colcon_cmd(p, "build")
+        if self.bp.symlink_install:
+            cmd.append("--symlink-install")
+        cmd += self.bp.colcon_args + p.colcon_args
+        if p.build_type in ("ament_cmake", "cmake"):
+            cmd += ["--cmake-args", f"-DCMAKE_BUILD_TYPE={self.bp.build_type}", *self.bp.colcon_cmake_args, *p.cmake_args]
+        return cmd
+
+    def _colcon_test_cmd(self, p):
+        """
+        Returns the colcon test command of 'p'.
+        """
+        return self._colcon_cmd(p, "test") + ["--return-code-on-test-failure", "--event-handlers", "console_direct+"]
+
+    def _pkg_env(self, p):
+        """
+        Returns the build environment of 'p': its venv (if any), MAKEFLAGS, and its 'env'.
+        """
+        env = self._venv_env(self.bp.venvs[p.venv]) if p.venv else dict(self.env)
+        env.setdefault("MAKEFLAGS", f"-j{self.bp.jobs}")
+        env.update(p.env)
+        return env
+
+    def _pkg_build(self, p):
+        """
+        Builds 'p' with colcon.
+        """
+        self.sh(self._colcon_build_cmd(p), cwd=self.bp.ws, env=self._pkg_env(p))
+
+    def _pkg_test(self, p):
+        """
+        Tests 'p' with colcon.
+        """
+        self.sh(self._colcon_test_cmd(p), cwd=self.bp.ws, env=self._pkg_env(p))
+
+    def clean(self, targets):
+        """
+        Removes the build output and the stamps of each target in 'targets'.
+        """
+        if not targets:
+            raise BlueprintError("--clean needs at least one target, or --all")
+        libs = {lib.name: lib for lib in self.bp.libraries}
+        pkgs = {p.name: p for p in self.bp.packages}
+        for t in targets:
+            if t.startswith("venv/"):
+                name = t.removeprefix("venv/")
+                if name not in self.bp.venvs:
+                    raise BlueprintError(f"unknown target '{t}'")
+                self._clean_venv(self.bp.venvs[name])
+                continue
+            name = t.split("/")[0]
+            if name in libs:
+                self._clean_library(libs[name])
+            elif name in pkgs:
+                self._clean_package(pkgs[name])
+            else:
+                raise BlueprintError(f"unknown target '{t}'")
+
+    def _clean_library(self, lib):
+        """
+        Removes the installed files, the build folder, and the stamps of 'lib'.
+        """
+        bdir = self._bdir(lib)
+        installed = bdir / "install_manifest.txt"     # written by 'cmake --install'
+        if installed.is_file():
+            for line in installed.read_text().splitlines():
+                Path(line).unlink(missing_ok=True)
+            print(paint(f"[clean] library {lib.name} : removed installed files", "clean"))
+        shutil.rmtree(bdir, ignore_errors=True)
+        shutil.rmtree(self.stamps_lib / lib.name, ignore_errors=True)
+
+    def _clean_package(self, p):
+        """
+        Removes the build folder, the install folder, and the stamps of 'p'.
+        """
+        ws = self.bp.ws
+        for d in (ws / "build" / p.name, ws / "install" / p.name, self.stamps_ws / p.name):
+            shutil.rmtree(d, ignore_errors=True)
+        print(paint(f"[clean] package {p.name} : removed build and install folders", "clean"))
+
+    def _clean_venv(self, venv):
+        """
+        Removes 'venv' with rmvirtualenv.
+        """
+        if venv.dir.exists():
+            self._wrapper("rmvirtualenv", venv.name)
+        print(paint(f"[clean] venv/{venv.name} : removed", "clean"))
+
+
+
+# --- Commands -------------------------------------------------------------------
+
+
+def print_env(bp, shell):
+    """
+    Prints the shell lines for the rc files: the ROS setup, the library prefix, the workspace overlay, and virtualenvwrapper.
+    """
+    q = shlex.quote
+    distro = os.environ.get("ROS_DISTRO", "")
+    lines = [f"source /opt/ros/{distro}/setup.{shell}"]
+    for var, sub in LIB_PATHS:
+        lines.append(f'export {var}={q(f"{bp.lib_install}{sub}")}"${{{var}:+:${{{var}}}}}"')
+    setup = q(str(bp.ws / "install" / f"local_setup.{shell}"))
+    lines.append(f"[ -f {setup} ] && source {setup}")
+    lines.append(f"export WORKON_HOME={q(str(bp.venv_root))}")
+    lines.append('export VIRTUALENVWRAPPER_PYTHON="${VIRTUALENVWRAPPER_PYTHON:-/usr/bin/python3}"')
+    lines.append('command -v virtualenvwrapper.sh >/dev/null && source "$(command -v virtualenvwrapper.sh)"')
+    print("\n".join(lines))
+
+
+def print_targets(runner):
+    """
+    Prints each target with its kind, its folder, and its steps ('skip' for a target with 'skip: true').
+    """
+    bp = runner.bp
+
+    def relative(path):
+        """
+        Returns 'path' relative to the blueprint folder if it is inside it.
+        """
+        return str(path.relative_to(bp.root)) if path.is_relative_to(bp.root) else str(path)
+
+    rows = []
+    for lib in bp.libraries:
+        rows.append(("library", lib.name, relative(lib.path), lib.skip))
+    for venv in bp.venvs.values():
+        rows.append(("venv", f"venv/{venv.name}", relative(venv.dir), False))
+    for p in bp.packages:
+        rows.append(("package", p.name, relative(p.path), p.skip))
+    if not rows:
+        return
+    name_width = max(len(r[1]) for r in rows)
+    path_width = max(len(r[2]) for r in rows)
+    for kind, name, path, skip in rows:
+        steps = [s for s in runner.order if s == name or s.rsplit("/", 1)[0] == name]
+        state = paint("skip", "skip") if skip else ", ".join(s.rsplit("/", 1)[-1] if s != name else "venv" for s in steps)
+        print(f"{kind:8s} {name:{name_width}s}  {path:{path_width}s}  {state}")
+
+
+def print_list(runner, names):
+    """
+    Prints the state (ok or stale) and the upstream steps of each step in 'names'.
+    """
+    for n in names:
+        step = runner.steps[n]
+        state = paint("ok   ", "ok") if runner.stamped(step) else paint("stale", "stale")
+        deps = f"  <- {', '.join(step.deps)}" if step.deps else ""
+        print(f"{state} {n:28s}{deps}")
+
+
+def parse_args():
+    """
+    Returns the command-line options.
+    """
+    ap = argparse.ArgumentParser(prog="workspace", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("targets", nargs="*")
+    ap.add_argument("-f", "--file", default=os.environ.get("BLUEPRINT",
+                                                           os.path.join(os.environ.get("DEV_ROOT", "."), "blueprint.yaml")))
+    ap.add_argument("--all", action="store_true", help="select all targets, for example workspace --clean --all")
+    ap.add_argument("--targets", dest="targets_list", action="store_true", help="print the targets, their kind, folder and steps, then exit")
+    ap.add_argument("--list", action="store_true", help="print the steps and their state, then exit")
+    ap.add_argument("--check", action="store_true", help="validate the blueprint and exit")
+    ap.add_argument("--force", action="store_true", help="run the steps also when their inputs did not change")
+    ap.add_argument("--dry-run", action="store_true", help="print which steps run, do not run them")
+    ap.add_argument("--up-to", action="store_true", help="also run the upstream steps of the targets")
+    ap.add_argument("--no-test", action="store_true", help="do not run test steps")
+    ap.add_argument("--clean", action="store_true", help="remove build, install and stamps of the targets")
+    ap.add_argument("--print-env", choices=("bash", "zsh"), help="print shell lines that set up the environment")
+    return ap.parse_args()
+
+
+def run(args):
+    """
+    Runs the command that 'args' selects.
+    """
+    if args.print_env:
+        print_env(Blueprint(Path(args.file), paths_only=True), args.print_env)
+        return
+    bp = Blueprint(Path(args.file))
+    for path in bp.unlisted():
+        print(paint(f"[warn] not listed in {bp.file.name}, not built : {path.relative_to(bp.root)}", "warn", sys.stderr), file=sys.stderr)
+    if args.check:
+        print(paint(f"[ok]   {bp.file} : {len(bp.libraries)} libraries, {len(bp.venvs)} venvs, {len(bp.packages)} packages", "ok"))
+        return
+    runner = Runner(bp, args)
+    if args.targets_list:
+        print_targets(runner)
+        return
+    if args.all and args.targets:
+        raise BlueprintError("--all and target names cannot be used together")
+    if args.clean:
+        runner.clean(runner.targets() if args.all else args.targets)
+        return
+    names = runner.select(args.targets, args.up_to)
+    if args.list:
+        print_list(runner, names)
+        return
+    runner.execute(names)
+
+
+def main():
+    """
+    Runs the command and returns the exit code : 0 for success, 1 if a command failed, 2 for a blueprint error.
+    """
+    args = parse_args()
+    try:
+        run(args)
+    except BlueprintError as e:
+        print(paint(f"workspace : {e}", "error", sys.stderr), file=sys.stderr)
+        return 2
+    except subprocess.CalledProcessError as e:
+        print(paint(f"workspace : command failed with exit {e.returncode} : {shlex.join(map(str, e.cmd))}", "error", sys.stderr), file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
