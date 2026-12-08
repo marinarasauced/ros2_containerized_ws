@@ -17,8 +17,8 @@ This package is released under an [MIT license](LICENSE).
 Authors: [Marina Nelson](https://github.com/marinarasauced) <br/>
 Maintainer: Marina Nelson, marinarasauced@outlook.com
 
-Parts of this package were developed with the assistance of Claude Opus 5.5 by Anthropic.
-All AI contributions were reviewed, tested, and applied by the author.
+Parts of this package were developed with the assistance of ai coding models.
+All ai contributions were reviewed, tested, and applied by the author.
 
 ## Contents
 
@@ -34,7 +34,7 @@ All AI contributions were reviewed, tested, and applied by the author.
 | Docker | 29.10.0, Compose 5.8.0 |
 | NVIDIA Container Toolkit | 1.20.2 |
 | NVIDIA driver | 580 or newer (CUDA 13) |
-| GPU (required) | NVIDIA, x86_64 or Jetson AGX Orin |
+| GPU (required) | NVIDIA (x86_64 or aarch64) |
 
 All other dependencies (CUDA, ROS 2, CMake, Python) are in the image.
 
