@@ -18,7 +18,7 @@ Authors: [Marina Nelson](https://github.com/marinarasauced) <br/>
 Maintainer: Marina Nelson, marinarasauced@outlook.com
 
 Parts of this package were developed with the assistance of ai coding models.
-All ai contributions were reviewed, tested, and applied by the author.
+All ai contributions were reviewed, tested, and applied by the authors.
 
 ## Contents
 
