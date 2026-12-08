@@ -11,12 +11,10 @@ services:
         BASE_IMAGE: ${BASE_IMAGE}
         ROS_DISTRO: ${ROS_DISTRO}
         ROS_META: ${ROS_META}
-        ROS_APT_EXTRA: ${ROS_APT_EXTRA:-}
-        APT_EXTRA: ${APT_EXTRA:-}
         UID: ${UID}
         GID: ${GID}
-        USERNAME: ${DEV_USER}
-        DEV_ROOT: ${DEV_ROOT}
+        USERNAME: ${DEVELOPER}
+        COMMAND: ${COMMAND:-workspace}
 
     image: ${IMAGE}
     platform: ${PLATFORM:-linux/amd64}
@@ -26,33 +24,27 @@ services:
     ipc: host
     stdin_open: true
     tty: true
-    working_dir: ${DEV_ROOT}
+    working_dir: /home/${DEVELOPER}
 
-    environment:
-      DISPLAY: ${DISPLAY:-}
-      NVIDIA_DRIVER_CAPABILITIES: all
-      ROS_DOMAIN_ID: ${ROS_DOMAIN_ID:-2}
-      MPS: ${MPS:-0}
-      WORKSPACE_ARGS: ${WORKSPACE_ARGS:-}
-      CUDA_ARCHITECTURES: ${CUDA_ARCHITECTURES:-native}
+    env_file: ${CONTEXT}/container.env
 
     volumes:
       # build configuration (read-only)
-      - ${HOST_ROOT}/blueprint.yaml:${DEV_ROOT}/blueprint.yaml:ro
-      - ${HOST_ROOT}/libraries:${DEV_ROOT}/libraries
-      - ${HOST_ROOT}/ros2_ws:${DEV_ROOT}/ros2_ws
+      - ${CONTEXT}/blueprint.yaml:/home/${DEVELOPER}/blueprint.yaml:ro
+      - ${CONTEXT}/libraries:/home/${DEVELOPER}/libraries
+      - ${CONTEXT}/ros2_ws:/home/${DEVELOPER}/ros2_ws
       # libraries
-      - lib-build:${DEV_ROOT}/libraries/build
-      - ${LIB_INSTALL:-lib-install}:${DEV_ROOT}/libraries/install
+      - lib-build:/home/${DEVELOPER}/.libraries/build
+      - ${LIB_INSTALL:-lib-install}:/home/${DEVELOPER}/.libraries/install
       # ros2_ws
-      - ros2-build:${DEV_ROOT}/ros2_ws/build
-      - ${ROS_INSTALL:-ros2-install}:${DEV_ROOT}/ros2_ws/install
-      - ros2-log:${DEV_ROOT}/ros2_ws/log
+      - ros2-build:/home/${DEVELOPER}/ros2_ws/build
+      - ${ROS_INSTALL:-ros2-install}:/home/${DEVELOPER}/ros2_ws/install
+      - ros2-log:/home/${DEVELOPER}/ros2_ws/log
       # python3
-      - venvs:${DEV_ROOT}/.virtualenvs
-      - cache-pip:${DEV_ROOT}/.cache/pip
+      - venvs:/home/${DEVELOPER}/.virtualenvs
+      - cache-pip:/home/${DEVELOPER}/.cache/pip
       # other
-      - cache-shell:${DEV_ROOT}/.cache/shell
+      - cache-shell:/home/${DEVELOPER}/.cache/shell
       - /tmp/.X11-unix:/tmp/.X11-unix
 
 volumes:

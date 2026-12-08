@@ -2,15 +2,15 @@
 set -euo pipefail
 
 USERNAME=${USERNAME:-dev}
-DEV_ROOT=${DEV_ROOT:-/home/dev}
+COMMAND=${COMMAND:-workspace}
 U=$(id -u "${USERNAME}")
 G=$(id -g "${USERNAME}")
 
 while read -r target; do
     target=$(printf '%b' "${target}")
-    case "${target}" in "${DEV_ROOT}"/*) ;; *) continue ;; esac
+    case "${target}" in "/home/${USERNAME}"/*) ;; *) continue ;; esac
     d=${target}
-    while [ "${d}" != ${DEV_ROOT} ] && [ "${d}" != / ]; do
+    while [ "${d}" != "/home/${USERNAME}" ] && [ "${d}" != / ]; do
         [ "$(stat -c %u "${d}")" = 0 ] && chown "${U}:${G}" "${d}"
         d=$(dirname "${d}")
     done
@@ -27,14 +27,13 @@ for gid in $(stat -c %g /dev/dri/card* /dev/dri/renderD* 2>/dev/null | sort -u);
 done
 shopt -u nullglob
 
-export HOME="${DEV_ROOT}"
+export HOME="/home/${USERNAME}"
 as_user() { setpriv --reuid "${U}" --regid "${G}" --init-groups -- "$@"; }
 
 if [ "${1:-}" = "--blueprint" ]; then
     shift
-    as_user workspace ${WORKSPACE_ARGS:-} || echo "entrypoint : blueprint failed (the command starts anyway)" >&2
+    as_user "${COMMAND}" build ${COMMAND_ARGS:-} || echo "entrypoint : ${COMMAND} failed (the command starts anyway)" >&2
 fi
-
 
 if [ "${MPS:-0}" = 1 ]; then
     as_user sh -c 'mkdir -p /tmp/nvidia-mps-log && CUDA_MPS_LOG_DIRECTORY=/tmp/nvidia-mps-log nvidia-cuda-mps-control -d' \

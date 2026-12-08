@@ -1,18 +1,9 @@
-# =====================================================================================
-#   blueprint.yaml
-# -------------------------------------------------------------------------------------
-# The `workspace` command reads only this files.
-# It builds in the order
-#   1. libraries    CMake libraries (in list order) into one install prefix
-#   2. venvs        Python3 venvs according to requirement files
-#   3. packages     ROS 2 packages (in dependency order).
-# Packages and libraries not in this file are not built.
-# =====================================================================================
+
 version: 1
 
 paths:
-  library_build: libraries/build
-  library_install: libraries/install
+  library_build: .libraries/build
+  library_install: .libraries/install
   workspace: ros2_ws
   venvs: ${WORKON_HOME}
 
@@ -21,18 +12,16 @@ defaults:
   cmake:
     generator: Ninja
     build_type: Release
-    args: [-DBUILD_SHARED_LIBS=ON, "-DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCHITECTURES}"]
+    args:
+      - -DBUILD_SHARED_LIBS=ON
+      - -DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCHITECTURES}
   colcon:
     symlink_install: true
     args: []
     cmake_args: []
-# -------------------------------------------------------------------------------------
 
-# VIRTUAL ENVIRONMENTS
 venvs:
 
-# LIBRARIES
 libraries:
 
-# ROS 2 PACKAGES
 packages:

@@ -40,14 +40,18 @@ All other dependencies (CUDA, ROS 2, CMake, Python) are in the image.
 
 ## Installation
 
-Copy the image settings and set `HOST_ROOT` to this directory on your system path.
+Clone the repository.
 
 ```zsh
 git clone https://github.com/marinarasauced/ros2_containerized_ws.git
-cd ros2_containerized_ws/ && pwd
+cd ros2_containerized_ws/
 ```
 
-In `docker/.env`, replace `HOST_ROOT` with the output of `pwd`.
+The settings are in two files:
+
+- `docker/.env` : image and compose settings (user, base image, ROS 2 distribution, command name). `CONTEXT` is the repository root relative to `docker/` (default `..`).
+- `container.env` : environment variables inside the container (`ROS_DOMAIN_ID`, `DISPLAY`, ...). The container gets these values as written, also if the shell sets the same variables.
+
 Build the image and run the container.
 During each compose run, the container builds the workspace.
 
@@ -73,13 +77,20 @@ The shell has ROS 2, the library install prefix, and the workspace overlay set u
 The command `workon` lists the venvs and running `workon <name>` activates a venv.
 Running `deactivate` leaves the venv.
 
+### Command name
+
+The build command is `workspace` by default.
+To change its name, set `COMMAND` in `docker/.env` and build the image again ; e.g., `COMMAND=banana`.
+The image installs the command with that name, and the entrypoint, `doctor`, and the shell rc files use it.
+Set `COMMAND_ARGS` in `container.env` to give arguments to `build` at each compose run ; e.g., `COMMAND_ARGS=--no-test`.
+
 ### workspace
 
 The `workspace` command builds the steps whose inputs have changes since the last call.
-It is invoked by default during each compose up.
+The entrypoint runs `workspace build` during each compose up.
 
 ```zsh
-workspace
+workspace build
 ```
 
 A step is one venv, one library build or test, or one package build or test.
@@ -87,16 +98,25 @@ A target is a step name or a name for all steps.
 
 | Command | Effect |
 |---|---|
-| `workspace <target>` | runs the target and the venv of a package |
-| `workspace --up-to <target>` | also runs all upstream steps |
-| `workspace --list` | prints the steps, their state (ok or stale), and their upstream steps |
-| `workspace --dry-run` | prints which steps run, and runs none |
-| `workspace --force <target>` | runs the target also if its inputs did not change |
-| `workspace --no-test` | skips the test steps |
-| `workspace --clean <target>` | removes the build output and the stamps of the target |
-| `workspace --check` | checks `blueprint.yaml` only |
+| `workspace` | prints the help |
+| `workspace check` | checks `blueprint.yaml` only |
+| `workspace build [<target> ...]` | builds the targets (default: all) and runs their tests ; a package also gets its venv |
+| `workspace build --progressive <target>` | also runs all upstream steps |
+| `workspace build --force <target>` | runs the target also if its inputs did not change |
+| `workspace build --smoke` | prints which steps run, and runs none |
+| `workspace build --no-test` | skips the test steps |
+| `workspace test [<target> ...]` | runs only the test steps ; `--progressive` also builds the upstream steps |
+| `workspace list [<target> ...]` | prints the steps, their state (ok or stale), and their upstream steps |
+| `workspace list --targets [<target> ...]` | prints the targets, their kind, folder, and steps |
+| `workspace clean <target> ...` | removes the build output and the stamps of the targets |
+| `workspace clean --libraries --venvs --packages` | removes one or more groups of targets |
+| `workspace clean --all` | removes all targets |
+| `workspace print` | prints the shell lines that set up the environment (bash and zsh) |
 
-Set `NO_COLOR=1` to print without colors.
+Without a subcommand, `workspace` prints the help.
+Options such as `-f <blueprint>` come after the subcommand.
+
+Set `COLORED=0` to print without colors.
 
 ### doctor
 
@@ -106,7 +126,7 @@ The `doctor` command checks that the CUDA toolkit of the image runs on the drive
 docker compose run --rm dev doctor
 ```
 
-It compiles and runs a small kernel and prints the driver and image CUDA versions.
+It prints the OS and toolchain versions, compiles and runs a small kernel, prints the driver and image CUDA versions, and then checks `blueprint.yaml`.
 The status `OK` means that the image works on the host.
 
 ## Blueprint
@@ -146,8 +166,8 @@ packages:
 
 | Key | Default | Meaning |
 |---|---|---|
-| `library_build` | `libraries/build` | one CMake build folder for each library |
-| `library_install` | `libraries/install` | common install prefix of all libraries |
+| `library_build` | `.libraries/build` | one CMake build folder for each library |
+| `library_install` | `.libraries/install` | common install prefix of all libraries |
 | `workspace` | `ros2_ws` | ROS 2 workspace |
 | `venvs` | `$WORKON_HOME` | folder of the venvs |
 

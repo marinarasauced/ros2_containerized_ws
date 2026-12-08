@@ -1,9 +1,17 @@
 #!/usr/bin/env bash
-# Checks that the CUDA toolkit of this image runs on the GPU driver of the host.
-# usage : docker compose run --rm dev doctor
 set -euo pipefail
+
+os_name=$(. /etc/os-release 2>/dev/null && printf '%s' "${PRETTY_NAME:-unknown}" || printf 'unknown')
+echo "OS: ${os_name} ($(uname -m))"
+c++ --version | head -n1
+cmake --version | head -n1
+echo "ninja $(ninja --version)"
+nvcc --version | tail -n1
+echo "ROS 2: ${ROS_DISTRO:-unknown}"
+
 dir=$(mktemp -d)
 trap 'rm -rf "${dir}"' EXIT
+
 cat > "${dir}/check.cu" <<'EOF'
 #include <cstdio>
 #include <cuda_runtime.h>
@@ -19,7 +27,7 @@ int main() {
     int n = 0;
     cudaError_t e = cudaGetDeviceCount(&n);
     if (e != cudaSuccess || n == 0) {
-        std::printf("FAIL: no device: %s\n", cudaGetErrorString(e));
+        std::printf("FAIL : no device : %s\n", cudaGetErrorString(e));
         return 1;
     }
     cudaDeviceProp p{};
@@ -33,10 +41,10 @@ int main() {
     e = cudaGetLastError();
     if (e == cudaSuccess) e = cudaMemcpy(&h, d, sizeof(int), cudaMemcpyDeviceToHost);
     if (e != cudaSuccess || h != 1) {
-        std::printf("FAIL: kernel: %s\n", cudaGetErrorString(e));
+        std::printf("FAIL : kernel : %s\n", cudaGetErrorString(e));
         return 1;
     }
-    std::printf("OK: a kernel ran on the GPU\n");
+    std::printf("OK : a kernel ran on the GPU\n");
     return 0;
 }
 EOF
@@ -44,3 +52,5 @@ arch=${CUDA_ARCHITECTURES:-native}
 [[ "${arch}" =~ ^[0-9]+$ ]] && arch="sm_${arch}"
 nvcc -arch="${arch}" -o "${dir}/check" "${dir}/check.cu"
 "${dir}/check"
+
+"${COMMAND:-workspace}" check

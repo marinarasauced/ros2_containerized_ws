@@ -1,0 +1,3 @@
+# Extra apt packages for the image, one or more per line.
+# Text after # is a comment. ROS 2 packages are allowed, because the ROS 2 apt source is set up first.
+# Rebuild the image after a change: docker compose build
