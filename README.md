@@ -25,7 +25,6 @@ All ai contributions were reviewed, tested, and applied by the author.
 - [Requirements](#requirements)
 - [Installation](#installation)
 - [Usage](#usage)
-- [Docs](#docs)
 
 ## Requirements
 
