@@ -26,7 +26,7 @@ services:
     tty: true
     working_dir: /home/${DEVELOPER}
 
-    env_file: ${CONTEXT}/container.env
+    env_file: ${CONTEXT}/.env
 
     volumes:
       # build configuration (read-only)

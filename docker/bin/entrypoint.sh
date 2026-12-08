@@ -32,7 +32,7 @@ as_user() { setpriv --reuid "${U}" --regid "${G}" --init-groups -- "$@"; }
 
 if [ "${1:-}" = "--blueprint" ]; then
     shift
-    as_user "${COMMAND}" build ${COMMAND_ARGS:-} || echo "entrypoint : ${COMMAND} failed (the command starts anyway)" >&2
+    as_user "${COMMAND}" build || echo "entrypoint : ${COMMAND} failed (the command starts anyway)" >&2
 fi
 
 if [ "${MPS:-0}" = 1 ]; then

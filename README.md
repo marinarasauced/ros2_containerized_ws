@@ -50,8 +50,9 @@ cd ros2_containerized_ws/
 The settings are in two files:
 
 - `docker/.env` : image and compose settings (user, base image, ROS 2 distribution, command name). `CONTEXT` is the repository root relative to `docker/` (default `..`).
-- `container.env` : environment variables inside the container (`ROS_DOMAIN_ID`, `DISPLAY`, ...). The container gets these values as written, also if the shell sets the same variables.
+- `.env` (repository root) : environment variables inside the container (`ROS_DOMAIN_ID`, `DISPLAY`, ...). The container gets these values as written, also if the shell sets the same variables.
 
+Extra apt packages for the image are listed in `docker/apt.txt`.
 Build the image and run the container.
 During each compose run, the container builds the workspace.
 
@@ -82,7 +83,6 @@ Running `deactivate` leaves the venv.
 The build command is `workspace` by default.
 To change its name, set `COMMAND` in `docker/.env` and build the image again ; e.g., `COMMAND=banana`.
 The image installs the command with that name, and the entrypoint, `doctor`, and the shell rc files use it.
-Set `COMMAND_ARGS` in `container.env` to give arguments to `build` at each compose run ; e.g., `COMMAND_ARGS=--no-test`.
 
 ### workspace
 
